@@ -40,11 +40,12 @@ program
 
 program
   .command('init')
-  .description('Authenticate (OAuth), select harness + archetype, install team, write .moot/actors.json')
+  .description('Adopt agents in an existing space or install a team')
   .option('--force', 'Rotate keys for already-keyed agents (destructive)', false)
   .option('--yes', 'Skip all confirmation prompts', false)
   .option('--api-url <url>', 'Moot API URL (overrides stored credential)')
   .option('--profile <name>', 'Named profile (default "default")')
+  .option('--space-id <id>', 'Adopt sponsored agents in this existing space (defaults to [convo].space_id)')
   .option('--archetype <id>', 'Archetype to install (skips prompt)')
   .option(
     '--harness <name>',

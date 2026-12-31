@@ -19,7 +19,7 @@ export interface InstallResponse {
 }
 
 export interface GenerateArgs {
-  installResp: InstallResponse;
+  installResp: Pick<InstallResponse, 'space_id' | 'space_name' | 'actors'>;
   cwd: string;
   force?: boolean;
   yes?: boolean;

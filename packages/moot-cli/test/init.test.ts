@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { server } from './setup.js';
+import { writeOAuthCredential } from './harness/helpers.js';
 
 // F11.10: type-anchor msw mock bodies on OAS-generated types so missing
 // fields surface as compile errors. R7 covers the type-compile invariant.
@@ -55,6 +56,16 @@ function writeCredential(): void {
   );
 }
 
+function spaceHandlers(spaceId: string, agentIds: string[]) {
+  const url = 'http://convo.test/api/spaces/' + spaceId;
+  return [
+    http.get(url, () => HttpResponse.json({ space_id: spaceId, status: 'active' })),
+    http.get(url + '/participants', () => HttpResponse.json(
+      agentIds.map(participant_id => ({ participant_id, participant_type: 'agent' })),
+    )),
+  ];
+}
+
 describe('cmdInit', () => {
   it('errors in headless env when no credential (T3)', async () => {
     const prev = { display: process.env.DISPLAY, wayland: process.env.WAYLAND_DISPLAY };
@@ -72,6 +83,7 @@ describe('cmdInit', () => {
   it('rotates keys and writes .moot/actors.json (T4)', async () => {
     writeCredential();
     server.use(
+      ...spaceHandlers('spc_abc', ['act_1', 'act_2']),
       http.get('http://convo.test/api/actors/me', () =>
         HttpResponse.json({
           actor_id: 'usr_1',
@@ -242,6 +254,12 @@ describe('cmdInit', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         ) as unknown as Response;
       }
+      if (url.endsWith('/api/spaces/spc_abc')) {
+        return Response.json({ space_id: 'spc_abc', status: 'active' });
+      }
+      if (url.endsWith('/api/spaces/spc_abc/participants')) {
+        return Response.json([{ participant_id: 'act_1', participant_type: 'agent' }]);
+      }
       if (url.endsWith('/api/actors/me/agents')) {
         return new Response(
           JSON.stringify([
@@ -293,6 +311,7 @@ describe('cmdInit', () => {
       '{"preserved": true}',
     );
     server.use(
+      ...spaceHandlers('spc_abc', ['act_1', 'act_2']),
       http.get('http://convo.test/api/actors/me', () =>
         HttpResponse.json({
           actor_id: 'usr_1',
@@ -348,5 +367,119 @@ describe('cmdInit', () => {
       display_name: 'TypeCheck',
     };
     expect(sample.actor_id).toBe('agt_typecheck');
+  });
+});
+
+describe('existing project spaces', () => {
+  const target = 'spc_target';
+  const base = 'http://convo.test/api';
+  const url = base + '/spaces/' + target;
+  const agent = (actor_id: string, display_name: string, api_key_prefix: string | null = null) =>
+    ({ actor_type: 'agent', actor_id, display_name, api_key_prefix });
+  const actorsPath = () => join(fakeCwd, '.moot', 'actors.json');
+  let rotations: string[];
+
+  beforeEach(() => {
+    rotations = [];
+    server.use(
+      ...spaceHandlers(target, ['agt_here', 'agt_guest']),
+      http.get(base + '/actors/me/agents', () => HttpResponse.json([
+        agent('agt_elsewhere', 'Leader', 'old'),
+        agent('agt_here', 'Leader', 'old'),
+        agent('agt_other', 'QA'),
+      ])),
+      http.post(base + '/actors/:id/rotate-key', ({ params, request }) => {
+        rotations.push(params.id + ':' + request.headers.get('X-Force-Rotate'));
+        return HttpResponse.json({ registration_ticket_id: 'rgt_test' });
+      }),
+      http.post(base + '/registration-tickets/rgt_test/exchange', () =>
+        HttpResponse.json({ api_key: 'new-key' })),
+    );
+  });
+
+  it('limits --force to sponsored participants even with identical names across projects', async () => {
+    writeCredential();
+    writeFileSync(join(fakeCwd, 'moot.toml'), '[convo]\nspace_id = "spc_other"');
+    const { cmdInit } = await import('../src/index.js');
+    const confirm = vi.fn(async () => true);
+    await cmdInit({ cwd: fakeCwd, spaceId: target, force: true, confirm });
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(target));
+    expect(rotations).toEqual(['agt_here:true']);
+    const saved = JSON.parse(readFileSync(actorsPath(), 'utf8'));
+    expect(saved.space_id).toBe(target);
+    expect(saved.actors).toEqual({
+      leader: { actor_id: 'agt_here', display_name: 'Leader', api_key: 'new-key' },
+    });
+  });
+
+  it('uses the TOML space for OAuth with Codex and skips keyed and unrelated agents', async () => {
+    writeOAuthCredential(fakeHome);
+    writeFileSync(join(fakeCwd, 'moot.toml'), "[convo]\nspace_id = 'spc_target' # project");
+    server.use(
+      http.get(url + '/participants', () => HttpResponse.json([
+        { participant_id: 'p1', actor_id: 'agt_here', participant_type: 'agent' },
+        { participant_id: 'agt_keyed', participant_type: 'agent' },
+        { participant_id: 'agt_other', participant_type: 'human' },
+      ])),
+      http.get(base + '/actors/me/agents', () => HttpResponse.json([
+        agent('agt_here', 'Doc-Leader'), agent('agt_keyed', 'QA', 'old'), agent('agt_other', 'Other'),
+      ])),
+    );
+    const { cmdInit } = await import('../src/index.js');
+    await cmdInit({ cwd: fakeCwd, harness: 'codex' });
+    expect(rotations).toEqual(['agt_here:null']);
+    expect(JSON.parse(readFileSync(actorsPath(), 'utf8')).actors['doc-leader'].actor_id).toBe('agt_here');
+    expect(readFileSync(join(fakeCwd, '.devcontainer', 'devcontainer.json'), 'utf8')).toContain('moot-agent-team-codex');
+  });
+
+  it('also scopes forced adoption when falling back to the account default', async () => {
+    writeCredential();
+    server.use(http.get(base + '/actors/me', () =>
+      HttpResponse.json({ actor_id: 'usr_1', default_space_id: target })));
+    const { cmdInit } = await import('../src/index.js');
+    await cmdInit({ cwd: fakeCwd, force: true, yes: true });
+    expect(rotations).toEqual(['agt_here:true']);
+    expect(JSON.parse(readFileSync(actorsPath(), 'utf8')).space_id).toBe(target);
+  });
+
+  it('retains the saved space on re-init and respects cancellation before mutation', async () => {
+    writeCredential();
+    mkdirSync(join(fakeCwd, '.moot'));
+    const saved = JSON.stringify({ space_id: target });
+    writeFileSync(actorsPath(), saved);
+    const { cmdInit } = await import('../src/index.js');
+    const confirm = vi.fn(async () => false);
+    await cmdInit({ cwd: fakeCwd, force: true, confirm });
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(target));
+    expect(rotations).toEqual([]);
+    expect(readFileSync(actorsPath(), 'utf8')).toBe(saved);
+  });
+
+  it.each([
+    ['unknown space', http.get(url, () => new HttpResponse(null, { status: 404 })), /verify space/],
+    ['archived space', http.get(url, () => HttpResponse.json({ space_id: target, status: 'archived' })), /not active/],
+    ['unavailable roster', http.get(url + '/participants', () => new HttpResponse(null, { status: 403 })), /participants/],
+    ['empty roster', http.get(url + '/participants', () => HttpResponse.json([])), /No sponsored/],
+    ['role collision', http.get(base + '/actors/me/agents', () => HttpResponse.json([
+      agent('agt_here', 'Doc Lead'), agent('agt_guest', 'doc_lead'),
+    ])), /Duplicate or empty role/],
+  ] as const)('stops before rotation on %s', async (_, handler, error) => {
+    writeCredential();
+    server.use(handler);
+    const { cmdInit } = await import('../src/index.js');
+    await expect(cmdInit({ cwd: fakeCwd, force: true, yes: true, spaceId: target })).rejects.toThrow(error);
+    expect(rotations).toEqual([]);
+    expect(existsSync(actorsPath())).toBe(false);
+  });
+
+  it('rejects invalid bindings and incompatible flags before authentication', async () => {
+    const { cmdInit } = await import('../src/index.js');
+    await expect(cmdInit({ cwd: fakeCwd, spaceId: '../other' })).rejects.toThrow(/Invalid space/);
+    await expect(cmdInit({ cwd: fakeCwd, spaceId: target, harness: 'sdk' })).rejects.toThrow(/--space-id/);
+    await expect(cmdInit({ cwd: fakeCwd, spaceId: target, archetype: 'mootup/loop-3' })).rejects.toThrow(/--archetype/);
+    writeFileSync(join(fakeCwd, 'moot.toml'), '[convo]\nspace_id = ""');
+    await expect(cmdInit({ cwd: fakeCwd })).rejects.toThrow(/Invalid space/);
+    writeFileSync(join(fakeCwd, 'moot.toml'), '[convo');
+    await expect(cmdInit({ cwd: fakeCwd })).rejects.toThrow(/Cannot read moot.toml/);
   });
 });

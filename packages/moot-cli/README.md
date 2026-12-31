@@ -51,12 +51,40 @@ moot compact spec
 moot down
 ```
 
+## Use one account for several projects
+
+For a project with an existing space, join the agents to that space first.
+Run the following from the project directory, replacing the example ID.
+
+```bash
+moot init --profile personal --space-id spc_abc
+```
+
+The profile selects your credentials. To select the project, Moot checks
+`--space-id`, then `[convo].space_id` in `moot.toml`, then the space saved in
+`.moot/actors.json`. The flag applies to this invocation. Keep `moot.toml` in
+sync for subsequent launches. Without a project binding, the default Claude
+Code flow with a personal access token uses your account's default space.
+
+Moot checks the space is active and matches participating agents to your
+sponsored agents by ID. Agents with matching names in other projects are
+excluded. By default, only agents without keys are adopted. Use `--force`
+to replace an existing actors file and rotate keys for all your agents in
+the selected space. Review the listed IDs before confirming. **An agent
+has one key across all spaces it joins.** Use separate agent identities for
+projects that need independent credentials.
+
+Existing spaces work with Claude Code, Codex and Cursor Agent.
+`--archetype` installs a team separately and cannot be combined with
+`--space-id`. If the selected profile cannot access a space, initialization
+stops without falling back to another space.
+
 ## Command reference
 
 | Command | Runs | Delegates to |
 |---|---|---|
 | `moot login [--token <pat>] [--api-url <url>]` | host | writes `~/.mootup/credentials.json` |
-| `moot init [--force] [--yes] [--api-url <url>] [--harness <name>]` | host | rotates actor keys, writes `.moot/actors.json`, copies `.devcontainer/` |
+| `moot init [--profile <name>] [--space-id <id>] [--force] [--yes] [--api-url <url>] [--harness <name>]` | host | rotates actor keys, writes `.moot/actors.json`, copies `.devcontainer/` |
 | `moot up` | host → container | `devcontainer up` + `docker exec <cid> moot up` |
 | `moot down [role]` | container | `docker exec <cid> moot down [role]` |
 | `moot status` | container | `docker exec <cid> moot status` |
@@ -87,4 +115,4 @@ Run from a fresh test directory after logging in:
     moot status
     moot down
 
-`moot init` hits the authenticated `/api/actors/me`, `/api/actors/me/agents`, `/api/actors/{id}/rotate-key` endpoints against the API URL stored at login time. A reachable backend is required.
+Adoption uses the space and participant endpoints, `/api/actors/me/agents`, key rotation and registration ticket exchange. A reachable backend is required.

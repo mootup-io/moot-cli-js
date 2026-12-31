@@ -30,16 +30,17 @@ import {
 } from '../harness/index.js';
 import {
   generateClaudeCode,
-  writeActorsJson,
-  installDevcontainer,
+  type GenerateArgs,
   type InstallResponse,
 } from '../harness/claude-code.js';
 import { generateCursorAgent } from '../harness/cursor-agent.js';
 import { generateCursorIde } from '../harness/cursor-ide.js';
 import { generateCodex } from '../harness/codex.js';
 import { generateSdk } from '../harness/sdk.js';
+import { fetchProjectAgents, projectSpaceId, validateSpaceId } from './project-space.js';
 
 export interface InitOptions {
+  spaceId?: string;
   force?: boolean;
   yes?: boolean;
   apiUrl?: string;
@@ -58,8 +59,6 @@ export interface InitOptions {
 interface Agent {
   actor_id: string;
   display_name: string;
-  actor_type?: string;
-  api_key_prefix?: string | null;
 }
 
 /**
@@ -122,6 +121,16 @@ export async function cmdInit(opts: InitOptions): Promise<void> {
   const harness = classifyHarness(harnessName);
   validateFlagMatrix(harness, opts.archetype ? { archetype: opts.archetype } : {});
 
+  if (opts.spaceId !== undefined && (opts.archetype !== undefined || harness.topology === 'host-side-solo')) {
+    throw new Error('--space-id requires a team harness and cannot be combined with --archetype.');
+  }
+  if (harness.topology === 'devcontainer-team' && !force && existsSync(join(cwd, '.moot', 'actors.json'))) {
+    throw new Error('.moot/actors.json already exists. Use --force to rotate keys in the selected space.');
+  }
+  const spaceId = harness.topology === 'devcontainer-team' && opts.archetype === undefined
+    ? projectSpaceId(cwd, opts.spaceId)
+    : undefined;
+
   if (!existsSync(join(cwd, '.git'))) {
     console.warn(
       "Warning: this doesn't look like a git repository; " +
@@ -135,7 +144,7 @@ export async function cmdInit(opts: InitOptions): Promise<void> {
   const isStaticToken = Boolean(existing) && !isOAuth;
 
   if (!existing) {
-    await runOAuthFlowAndStore(profile, opts);
+    await runOAuthFlowAndStore(profile, opts, spaceId !== undefined);
   } else if (isOAuth) {
     await maybeRefreshAccessToken(profile, existing!, opts);
   }
@@ -147,31 +156,25 @@ export async function cmdInit(opts: InitOptions): Promise<void> {
 
   const apiUrl = opts.apiUrl ?? credAfter.api_url;
 
-  // Legacy keyless flow: pre-OAuth static-token credential on default (claude-code) devcontainer-team path.
-  if (isStaticToken && !opts.archetype && harness.name === 'claude-code') {
-    await legacyKeylessFlow({
-      cwd,
-      credential: credAfter,
-      apiUrl,
-      force,
-      yes,
-      confirm,
-      ...(opts.fetch ? { fetch: opts.fetch } : {}),
-    });
-    return;
-  }
-
   if (harness.topology === 'devcontainer-team') {
-    await devcontainerTeamFlow({
+    const team = {
       cwd,
-      harness,
       credential: credAfter,
       apiUrl,
       profile,
+      harness,
       force,
       yes,
       confirm,
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    };
+    // An existing project uses adoption even when authenticated via OAuth.
+    if (spaceId || (isStaticToken && !opts.archetype && harness.name === 'claude-code')) {
+      await adoptSpaceAgents({ ...team, ...(spaceId ? { spaceId } : {}) });
+      return;
+    }
+    await devcontainerTeamFlow({
+      ...team,
       ...(opts.promptArchetype ? { promptArchetype: opts.promptArchetype } : {}),
       ...(opts.archetype ? { archetype: opts.archetype } : {}),
     });
@@ -211,15 +214,6 @@ async function devcontainerTeamFlow(args: DevcontainerTeamArgs): Promise<void> {
     yes: args.yes,
     ...(args.promptArchetype ? { promptArchetype: args.promptArchetype } : {}),
   });
-
-  const actorsPath = join(args.cwd, '.moot', 'actors.json');
-  if (existsSync(actorsPath) && !args.force) {
-    console.error(
-      `Error: ${actorsPath} already exists.\n` +
-      `Use 'moot init --force' to rotate keys (invalidates the current set).`,
-    );
-    throw new Error('actors.json already exists (use --force)');
-  }
 
   const fetchImpl = args.fetch ?? globalThis.fetch;
   const idempotencyKey = generateIdempotencyKey();
@@ -273,6 +267,13 @@ async function devcontainerTeamFlow(args: DevcontainerTeamArgs): Promise<void> {
     storeCredential(updated, args.profile);
   }
 
+  await generateTeam(args, installResp);
+}
+
+async function generateTeam(
+  args: DevcontainerTeamArgs,
+  installResp: GenerateArgs['installResp'],
+): Promise<void> {
   const generatorArgs = {
     installResp,
     cwd: args.cwd,
@@ -345,7 +346,7 @@ async function hostSideSoloFlow(args: HostSideSoloArgs): Promise<void> {
   );
 }
 
-async function runOAuthFlowAndStore(profile: string, opts: InitOptions): Promise<void> {
+async function runOAuthFlowAndStore(profile: string, opts: InitOptions, adopting: boolean): Promise<void> {
   if (!shouldUseBrowser()) {
     throw new Error(
       'Headless environment detected (no DISPLAY/WAYLAND_DISPLAY); browser OAuth flow unavailable. ' +
@@ -354,6 +355,7 @@ async function runOAuthFlowAndStore(profile: string, opts: InitOptions): Promise
   }
   const apiUrl = opts.apiUrl ?? 'https://mootup.io';
   const flow = await runBrowserFlow({
+    ...(adopting ? { scope: 'actor:read space:read' } : {}),
     apiUrl,
     ...(opts.fetch ? { fetchImpl: opts.fetch } : {}),
     ...(opts.openBrowser ? { openImpl: opts.openBrowser } : {}),
@@ -432,63 +434,37 @@ async function resolveArchetype(opts: ResolveArchetypeOpts): Promise<ArchetypeEn
   return promptArchetype(opts.promptArchetype);
 }
 
-interface LegacyArgs {
-  cwd: string;
-  credential: Credential;
-  apiUrl: string;
-  force: boolean;
-  yes: boolean;
-  confirm: (prompt: string) => Promise<boolean>;
-  fetch?: typeof globalThis.fetch;
-}
+async function adoptSpaceAgents(args: DevcontainerTeamArgs & { spaceId?: string }): Promise<void> {
+  const { credential, apiUrl, force, yes, confirm } = args;
 
-async function legacyKeylessFlow(args: LegacyArgs): Promise<void> {
-  const { cwd, credential, apiUrl, force, yes, confirm } = args;
-  const actorsPath = join(cwd, '.moot', 'actors.json');
-  if (existsSync(actorsPath) && !force) {
-    console.error(
-      `Error: ${actorsPath} already exists.\n` +
-      `Use 'moot init --force' to rotate keys (invalidates the current set).`,
-    );
-    throw new Error('actors.json already exists (use --force)');
-  }
-
-  const token = credential.token;
   const client = createMootupClient({
     baseUrl: apiUrl,
-    apiKey: token,
+    apiKey: credential.token,
     ...(args.fetch ? { fetch: args.fetch } : {}),
   });
 
-  console.log(`Using profile default (authenticated on ${apiUrl})`);
-  const { spaceId } = await fetchActorAndSpace(client);
-  console.log(`Fetched your default space: ${spaceId}`);
-
-  const keyless = await fetchKeylessAgents(client, force);
-  if (keyless.length === 0) {
-    if (force) {
-      console.error('Error: no agents found in your default space to adopt.');
-    } else {
-      console.error(
-        'Error: no keyless agents found in your default space.\n' +
-        "If you've run 'moot init' before on this space, use " +
-        "'moot init --force' to rotate the existing keys.",
-      );
-    }
-    throw new Error('no agents to adopt');
+  console.log(`Using profile '${args.profile}' (authenticated on ${apiUrl})`);
+  const spaceId = args.spaceId ?? await fetchDefaultSpace(client);
+  console.log(`Adopting sponsored agents in space ${spaceId}`);
+  const members = await fetchProjectAgents(client, spaceId);
+  const agents = await fetchEligibleAgents(client, members, force);
+  if (agents.length === 0) {
+    throw new Error(
+      `No ${force ? '' : 'keyless '}sponsored agents to adopt in ${spaceId}. ` +
+      'Check the profile and space membership.' +
+      (force ? '' : ' Use --force to rotate existing keys.'),
+    );
   }
 
-  console.log(
-    `Found ${keyless.length} ${force ? 'agents' : 'keyless agents'} in default space:`,
-  );
-  for (const a of keyless) {
+  console.log(`Found ${agents.length} eligible agents in ${spaceId}:`);
+  for (const a of agents) {
     console.log(`  - ${a.display_name.padEnd(16)} (${a.actor_id})`);
   }
 
   if (force && !yes) {
     const ok = await confirm(
-      `This will rotate keys for ${keyless.length} agents. ` +
-      `Currently-connected agents will disconnect. Continue? [y/N] `,
+      `Rotate keys for ${agents.length} agents in ${spaceId}? ` +
+      `Shared agents will disconnect in every space. Continue? [y/N] `,
     );
     if (!ok) {
       console.log('Aborted.');
@@ -496,31 +472,11 @@ async function legacyKeylessFlow(args: LegacyArgs): Promise<void> {
     }
   }
 
-  console.log('\nRotating keys for keyless agents...');
-  const adopted = await rotateKeys(client, keyless, force, apiUrl, args.fetch ?? globalThis.fetch);
-
-  writeActorsJson({
-    cwd,
-    spaceId,
-    spaceName: spaceId,
-    apiUrl,
-    adopted,
-  });
-  console.log(
-    `Wrote .moot/actors.json        (${Object.keys(adopted).length} agents, chmod 600)`,
-  );
-
-  installDevcontainer({ cwd, templateName: 'devcontainer', overwrite: false });
-
-  console.log("\nDone. Run 'moot up' to bring your team online.");
+  const adopted = await rotateKeys(client, agents, force, apiUrl, args.fetch ?? globalThis.fetch);
+  await generateTeam(args, { space_id: spaceId, actors: adopted });
 }
 
-interface ActorAndSpace {
-  actor: Record<string, unknown>;
-  spaceId: string;
-}
-
-async function fetchActorAndSpace(client: MootupClient): Promise<ActorAndSpace> {
+async function fetchDefaultSpace(client: MootupClient): Promise<string> {
   const { data, response } = await client.GET('/api/actors/me');
   if (response.status !== 200) {
     throw new Error(
@@ -528,42 +484,35 @@ async function fetchActorAndSpace(client: MootupClient): Promise<ActorAndSpace> 
       `Your credential may have expired — run 'moot login' again.`,
     );
   }
-  const actor = data as Record<string, unknown> | undefined;
-  const spaceId = actor?.default_space_id;
-  if (typeof spaceId !== 'string') {
-    throw new Error(
-      'Your account has no default space. Contact support.',
-    );
-  }
-  return { actor: actor ?? {}, spaceId };
+  const spaceId = data?.default_space_id;
+  if (!spaceId) throw new Error('Your account has no default space. Specify --space-id.');
+  return validateSpaceId(spaceId, 'account default');
 }
 
-async function fetchKeylessAgents(
+function roleKey(name: string): string {
+  return name.toLowerCase().replace(/ /g, '_');
+}
+
+async function fetchEligibleAgents(
   client: MootupClient,
+  members: Set<string>,
   force: boolean,
 ): Promise<Agent[]> {
   const { data, response } = await client.GET('/api/actors/me/agents');
-  if (response.status !== 200) {
-    throw new Error(`Could not list agents (${response.status})`);
+  if (!response.ok || !Array.isArray(data)) {
+    throw new Error(`Could not list sponsored agents (${response.status}).`);
   }
-  const agents = (data as unknown[] | undefined) ?? [];
   const out: Agent[] = [];
-  for (const a of agents) {
-    if (!a || typeof a !== 'object') continue;
-    const r = a as Record<string, unknown>;
-    if (
-      typeof r.actor_id !== 'string' ||
-      typeof r.display_name !== 'string' ||
-      r.actor_type !== 'agent'
-    ) continue;
-    const keyed = typeof r.api_key_prefix === 'string' && r.api_key_prefix.length > 0;
-    if (!force && keyed) continue;
-    out.push({
-      actor_id: r.actor_id,
-      display_name: r.display_name,
-      actor_type: 'agent',
-      api_key_prefix: keyed ? (r.api_key_prefix as string) : null,
-    });
+  const roles = new Set<string>();
+  for (const agent of data) {
+    if (agent.actor_type !== 'agent' || !members.has(agent.actor_id)) continue;
+    if (!force && agent.api_key_prefix) continue;
+    const role = roleKey(agent.display_name);
+    if (!role || roles.has(role)) {
+      throw new Error(`Duplicate or empty role "${role}" in this space. Rename the agent before rotating keys.`);
+    }
+    roles.add(role);
+    out.push(agent);
   }
   return out;
 }
@@ -574,10 +523,10 @@ async function rotateKeys(
   force: boolean,
   apiUrl: string,
   fetchImpl: typeof globalThis.fetch,
-): Promise<Record<string, { actor_id: string; api_key: string; display_name: string }>> {
-  const adopted: Record<string, { actor_id: string; api_key: string; display_name: string }> = {};
+): Promise<InstallResponse['actors']> {
+  const adopted: InstallResponse['actors'] = Object.create(null);
   for (const agent of agents) {
-    const roleKey = agent.display_name.toLowerCase().replace(/ /g, '_');
+    const role = roleKey(agent.display_name);
     const { data, response } = await client.POST(
       '/api/actors/{actor_id}/rotate-key',
       {
@@ -599,7 +548,7 @@ async function rotateKeys(
       );
     }
     const apiKey = await exchangeRegistrationTicket(apiUrl, ticketId, fetchImpl);
-    adopted[roleKey] = {
+    adopted[role] = {
       actor_id: agent.actor_id,
       api_key: apiKey,
       display_name: agent.display_name,

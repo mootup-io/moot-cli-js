@@ -37,7 +37,8 @@
   "dependencies": {
     "@mootup/moot-sdk": "*",
     "@mootup/moot-templates": "*",
-    "commander": "^12.1.0"
+    "commander": "^12.1.0",
+    "smol-toml": "^1.9.1"
   },
   "optionalDependencies": {
     "keytar": "^7.9.0"
